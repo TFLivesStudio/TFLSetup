@@ -1,11 +1,15 @@
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::Sender;
 
 use velopack::bundle::Manifest;
 use velopack::sources::{self, UpdateSource};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackAsset};
+use zip::ZipArchive;
 
-use crate::config::{APP_ID, AppConfig};
+use crate::config::AppConfig;
 
 /// Modo detectado según si Velopack localizó una instalación previa.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,16 +34,21 @@ pub enum CheckOutcome {
     FeedEmpty,
 }
 
-/// Resultado de descargar el paquete.
+/// Resultado de descargar e instalar el paquete.
 #[derive(Debug, Clone)]
 pub enum DownloadOutcome {
     /// Actualización lista para aplicar mediante `UpdateManager`.
     ReadyToApply { info: Box<UpdateInfo> },
-    /// Paquete de instalación inicial descargado en el directorio indicado.
-    DownloadedToDisk { path: PathBuf, version: String },
+    /// Instalación limpia completada (paquete extraído o instalador nativo lanzado).
+    Installed {
+        version: String,
+        install_dir: PathBuf,
+        launch_target: Option<PathBuf>,
+        launched_installer: bool,
+    },
 }
 
-/// Wrapper sencillo sobre el motor de Velopack (`UpdateManager` + `UpdateSource`).
+/// Wrapper sobre el motor de Velopack (`UpdateManager` + `UpdateSource`).
 pub struct SetupEngine {
     config: AppConfig,
     manager: Option<UpdateManager>,
@@ -66,7 +75,9 @@ impl SetupEngine {
                 Some(um)
             }
             Err(err) => {
-                log::info!("No se detectó instalación Velopack previa ({err}). Usando modo Install.");
+                log::info!(
+                    "No se detectó instalación Velopack previa ({err}). Usando modo Install."
+                );
                 None
             }
         };
@@ -108,8 +119,9 @@ impl SetupEngine {
 
         let source = build_source(&self.config);
         let manifest = Manifest {
-            id: APP_ID.to_string(),
+            id: self.config.product.app_id.clone(),
             channel: self.config.channel.clone(),
+            main_exe: self.config.product.main_exe.clone(),
             ..Default::default()
         };
 
@@ -131,8 +143,10 @@ impl SetupEngine {
         }
     }
 
-    /// Descarga la actualización o el paquete inicial enviando progreso `0..=100`.
-    pub fn download(
+    /// Descarga y (en modo `Install`) instala realmente la aplicación:
+    /// - Si la fuente es un directorio local con instalador nativo (`Setup.exe`, `.AppImage`, `.pkg`, `.dmg`), lo instala/lanza.
+    /// - En caso contrario, descarga el paquete `.nupkg` de Velopack y lo extrae de forma segura en `<install_dir>/current/`.
+    pub fn download_and_prepare(
         &self,
         info: &UpdateInfo,
         progress: Option<Sender<i16>>,
@@ -145,26 +159,50 @@ impl SetupEngine {
             });
         }
 
+        let version = info.TargetFullRelease.Version.clone();
+
+        // Si el usuario apunta a un directorio local con instalador nativo de Velopack, preferirlo.
+        if let Some(native_installer) = find_local_native_installer(&self.config) {
+            if let Some(tx) = &progress {
+                let _ = tx.send(60);
+            }
+            let outcome = install_native_artifact(&native_installer, &self.config, &version)?;
+            if let Some(tx) = &progress {
+                let _ = tx.send(100);
+            }
+            return Ok(outcome);
+        }
+
         let source = build_source(&self.config);
         let packages_dir = self.config.install_dir.join("packages");
-        std::fs::create_dir_all(&packages_dir)
+        fs::create_dir_all(&packages_dir)
             .map_err(|err| format!("No se pudo crear '{}': {err}", packages_dir.display()))?;
 
-        // Sanitize filename to guard against path traversal in remote feeds.
+        // Protege contra path traversal en `FileName` de feeds remotos.
         let safe_name = sanitize_asset_filename(&info.TargetFullRelease.FileName)?;
         let target_path = packages_dir.join(safe_name);
         let partial_path = target_path.with_extension("partial");
 
         source
-            .download_release_entry(&info.TargetFullRelease, &partial_path, progress)
+            .download_release_entry(&info.TargetFullRelease, &partial_path, progress.clone())
             .map_err(|err| format!("Error al descargar paquete inicial: {err}"))?;
 
-        std::fs::rename(&partial_path, &target_path)
+        fs::rename(&partial_path, &target_path)
             .map_err(|err| format!("No se pudo finalizar el archivo descargado: {err}"))?;
 
-        Ok(DownloadOutcome::DownloadedToDisk {
-            path: target_path,
-            version: info.TargetFullRelease.Version.clone(),
+        let current_dir = self.config.install_dir.join("current");
+        let launch_target =
+            extract_nupkg_to_dir(&target_path, &current_dir, &self.config.product.main_exe)?;
+
+        if let Some(tx) = &progress {
+            let _ = tx.send(100);
+        }
+
+        Ok(DownloadOutcome::Installed {
+            version,
+            install_dir: current_dir,
+            launch_target,
+            launched_installer: false,
         })
     }
 
@@ -179,6 +217,233 @@ impl SetupEngine {
     }
 }
 
+/// Lanza un ejecutable instalado o un instalador nativo sin bloquear el hilo de UI.
+pub fn launch_target(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ext == "pkg" || ext == "dmg" || ext == "app" {
+            Command::new("open")
+                .arg(path)
+                .spawn()
+                .map_err(|err| format!("No se pudo abrir '{}': {err}", path.display()))?;
+            return Ok(());
+        }
+    }
+
+    Command::new(path)
+        .spawn()
+        .map_err(|err| format!("No se pudo iniciar '{}': {err}", path.display()))?;
+    Ok(())
+}
+
+/// Busca un instalador nativo generado por `vpk pack` dentro de una fuente local (`FileSource`).
+fn find_local_native_installer(config: &AppConfig) -> Option<PathBuf> {
+    let source = config.source.trim();
+    if source.starts_with("http://") || source.starts_with("https://") {
+        return None;
+    }
+
+    let dir = Path::new(source);
+    let entries = fs::read_dir(dir).ok()?;
+    let app_id_lower = config.product.app_id.to_ascii_lowercase();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if !name.contains(&app_id_lower) {
+            continue;
+        }
+
+        if is_native_installer_for_current_os(&name) {
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+fn is_native_installer_for_current_os(lower_filename: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        lower_filename.ends_with("-setup.exe") || lower_filename.ends_with("setup.exe")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        lower_filename.ends_with(".pkg") || lower_filename.ends_with(".dmg")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        lower_filename.ends_with(".appimage")
+    }
+}
+
+fn install_native_artifact(
+    installer_path: &Path,
+    config: &AppConfig,
+    version: &str,
+) -> Result<DownloadOutcome, String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let file_name = installer_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&config.product.main_exe);
+        let dest_dir = config.install_dir.join("current");
+        fs::create_dir_all(&dest_dir)
+            .map_err(|err| format!("No se pudo crear '{}': {err}", dest_dir.display()))?;
+        let dest_path = dest_dir.join(file_name);
+        fs::copy(installer_path, &dest_path)
+            .map_err(|err| format!("No se pudo copiar AppImage: {err}"))?;
+        set_executable(&dest_path)?;
+        return Ok(DownloadOutcome::Installed {
+            version: version.to_string(),
+            install_dir: dest_dir,
+            launch_target: Some(dest_path),
+            launched_installer: false,
+        });
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        launch_target(installer_path)?;
+        Ok(DownloadOutcome::Installed {
+            version: version.to_string(),
+            install_dir: config.install_dir.clone(),
+            launch_target: Some(installer_path.to_path_buf()),
+            launched_installer: true,
+        })
+    }
+}
+
+/// Extrae un paquete `.nupkg` (ZIP de Velopack) de forma segura en `dest_dir`.
+/// Si el archivo contiene entradas bajo `lib/app/` (formato estándar de Velopack),
+/// aplana ese prefijo para que el ejecutable quede directamente en `dest_dir/<main_exe>`.
+pub fn extract_nupkg_to_dir(
+    nupkg_path: &Path,
+    dest_dir: &Path,
+    main_exe: &str,
+) -> Result<Option<PathBuf>, String> {
+    let file = File::open(nupkg_path)
+        .map_err(|err| format!("No se pudo abrir '{}': {err}", nupkg_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|err| format!("El paquete '{}' no es un archivo ZIP/nupkg válido: {err}", nupkg_path.display()))?;
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|err| format!("No se pudo crear '{}': {err}", dest_dir.display()))?;
+
+    let mut detected_main: Option<PathBuf> = None;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|err| format!("Error leyendo entrada #{i} del paquete: {err}"))?;
+        let raw_name = entry.name().replace('\\', "/");
+
+        // Ignora metadatos NuGet que no forman parte del binario instalado.
+        if raw_name.ends_with(".nuspec")
+            || raw_name.starts_with("[Content_Types]")
+            || raw_name.starts_with("_rels/")
+            || raw_name.starts_with("package/")
+        {
+            continue;
+        }
+
+        let stripped = strip_velopack_payload_prefix(&raw_name);
+        let safe_rel = validate_relative_zip_path(stripped)?;
+        if safe_rel.as_os_str().is_empty() {
+            continue;
+        }
+
+        let out_path = dest_dir.join(&safe_rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|err| format!("No se pudo crear '{}': {err}", out_path.display()))?;
+            continue;
+        }
+
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("No se pudo crear '{}': {err}", parent.display()))?;
+        }
+
+        let mut outfile = File::create(&out_path)
+            .map_err(|err| format!("No se pudo crear '{}': {err}", out_path.display()))?;
+        io::copy(&mut entry, &mut outfile)
+            .map_err(|err| format!("Error extrayendo '{}': {err}", out_path.display()))?;
+
+        let is_main = out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(main_exe));
+
+        if is_main {
+            let _ = set_executable(&out_path);
+            detected_main = Some(out_path);
+        } else {
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                if mode & 0o111 != 0 {
+                    let _ = set_executable(&out_path);
+                }
+            }
+        }
+    }
+
+    Ok(detected_main)
+}
+
+fn strip_velopack_payload_prefix(entry_name: &str) -> &str {
+    if let Some(rest) = entry_name.strip_prefix("lib/app/") {
+        return rest;
+    }
+    if let Some(after_lib) = entry_name.strip_prefix("lib/") {
+        if let Some((_tfm, rest)) = after_lib.split_once('/') {
+            return rest;
+        }
+    }
+    entry_name
+}
+
+fn validate_relative_zip_path(raw: &str) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Ruta insegura detectada dentro del paquete: '{raw}'"));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let perms = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(path, perms)
+        .map_err(|err| format!("No se pudo marcar ejecutable '{}': {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 /// Crea el `UpdateSource` apropiado para GitHub, HTTP o ruta local.
 fn build_source(config: &AppConfig) -> Box<dyn UpdateSource> {
     let input = config.source.trim();
@@ -186,7 +451,7 @@ fn build_source(config: &AppConfig) -> Box<dyn UpdateSource> {
         Box::new(sources::GithubSource::new(
             input,
             None,
-            config.include_prereleases,
+            config.effective_include_prereleases(),
         ))
     } else if input.starts_with("http://") || input.starts_with("https://") {
         Box::new(sources::HttpSource::new(input))
@@ -235,8 +500,8 @@ fn format_velopack_error(raw: &str, config: &AppConfig) -> String {
     if raw.contains("releases.") || raw.contains("404") || raw.contains("Not Found") {
         format!(
             "No se encontró el feed Velopack 'releases.{}.json' en {}. \
-             Asegúrate de empaquetar y subir una release con `vpk pack`.",
-            config.channel, config.source
+             Asegúrate de empaquetar y subir una release con `vpk pack --channel {}`.",
+            config.channel, config.source, config.channel
         )
     } else {
         raw.to_string()
@@ -246,6 +511,8 @@ fn format_velopack_error(raw: &str, config: &AppConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
 
     #[test]
     fn rejects_path_traversal_asset_names() {
@@ -257,6 +524,63 @@ mod tests {
             sanitize_asset_filename("TFLClient-1.2.3-full.nupkg").unwrap(),
             "TFLClient-1.2.3-full.nupkg"
         );
+    }
+
+    #[test]
+    fn rejects_zip_slip_paths() {
+        assert!(validate_relative_zip_path("../outside").is_err());
+        assert!(validate_relative_zip_path("/etc/passwd").is_err());
+        assert_eq!(
+            validate_relative_zip_path("subdir/tflclient-gpui").unwrap(),
+            PathBuf::from("subdir/tflclient-gpui")
+        );
+    }
+
+    #[test]
+    fn strips_velopack_lib_app_prefix() {
+        assert_eq!(
+            strip_velopack_payload_prefix("lib/app/tflclient-gpui"),
+            "tflclient-gpui"
+        );
+        assert_eq!(
+            strip_velopack_payload_prefix("lib/net8.0/app.dll"),
+            "app.dll"
+        );
+        assert_eq!(strip_velopack_payload_prefix("assets/icon.png"), "assets/icon.png");
+    }
+
+    #[test]
+    fn extracts_real_nupkg_and_finds_main_exe() {
+        let base = std::env::temp_dir().join(format!("tfl_setup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let nupkg = base.join("TFLClient-1.0.0-full.nupkg");
+        let dest = base.join("current");
+
+        {
+            let file = File::create(&nupkg).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("TFLClient.nuspec", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"<package/>").unwrap();
+            writer
+                .start_file("lib/app/tflclient-gpui", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"#!/bin/sh\necho ok\n").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let main_path = extract_nupkg_to_dir(&nupkg, &dest, "tflclient-gpui")
+            .unwrap()
+            .expect("should detect main executable");
+
+        assert_eq!(main_path, dest.join("tflclient-gpui"));
+        assert!(main_path.exists());
+        assert!(!dest.join("TFLClient.nuspec").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -6,13 +6,10 @@ mod updater;
 use std::process::ExitCode;
 
 use cli::{CliAction, parse_args, print_help};
-use config::APP_NAME;
 use updater::{CheckOutcome, DownloadOutcome, SetupEngine};
 
 fn main() -> ExitCode {
     // 1. Hooks de ciclo de vida de Velopack (siempre lo primero en `main()`).
-    // Cuando TFLSetup está empaquetado con `vpk`, esto gestiona eventos de
-    // instalación, actualización, desinstalación y versiones obsoletas.
     velopack::VelopackApp::build().run();
 
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -31,7 +28,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Version => {
-            println!("{APP_NAME} Setup v{}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "{} Setup v{}",
+                parsed.config.product.app_name,
+                env!("CARGO_PKG_VERSION")
+            );
             ExitCode::SUCCESS
         }
         CliAction::CheckOnly => run_cli_check(parsed.config),
@@ -44,6 +45,7 @@ fn main() -> ExitCode {
 }
 
 fn run_cli_check(config: config::AppConfig) -> ExitCode {
+    let app_name = config.product.app_name.clone();
     let engine = SetupEngine::new(config);
     match engine.check() {
         Ok(CheckOutcome::Available {
@@ -59,11 +61,14 @@ fn run_cli_check(config: config::AppConfig) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(CheckOutcome::UpToDate { current_version }) => {
-            println!("{APP_NAME} ya está actualizado (v{current_version}).");
+            println!("{app_name} ya está actualizado (v{current_version}).");
             ExitCode::SUCCESS
         }
         Ok(CheckOutcome::FeedEmpty) => {
-            println!("No hay paquetes disponibles para el canal '{}'.", engine.config().channel);
+            println!(
+                "No hay paquetes disponibles para el canal '{}'.",
+                engine.config().channel
+            );
             ExitCode::from(1)
         }
         Err(err) => {
@@ -74,11 +79,12 @@ fn run_cli_check(config: config::AppConfig) -> ExitCode {
 }
 
 fn run_cli_update(config: config::AppConfig) -> ExitCode {
+    let app_name = config.product.app_name.clone();
     let engine = SetupEngine::new(config);
     let info = match engine.check() {
         Ok(CheckOutcome::Available { info, .. }) => info,
         Ok(CheckOutcome::UpToDate { current_version }) => {
-            println!("{APP_NAME} ya está actualizado (v{current_version}).");
+            println!("{app_name} ya está actualizado (v{current_version}).");
             return ExitCode::SUCCESS;
         }
         Ok(CheckOutcome::FeedEmpty) => {
@@ -91,22 +97,37 @@ fn run_cli_update(config: config::AppConfig) -> ExitCode {
         }
     };
 
-    println!("Descargando v{}...", info.TargetFullRelease.Version);
-    match engine.download(&info, None) {
+    println!("Instalando v{}...", info.TargetFullRelease.Version);
+    match engine.download_and_prepare(&info, None) {
         Ok(DownloadOutcome::ReadyToApply { info }) => {
-            println!("Aplicando actualización v{}...", info.TargetFullRelease.Version);
+            println!(
+                "Aplicando actualización v{}...",
+                info.TargetFullRelease.Version
+            );
             if let Err(err) = engine.apply_and_restart(&info) {
                 eprintln!("Error aplicando actualización: {err}");
                 return ExitCode::from(1);
             }
             ExitCode::SUCCESS
         }
-        Ok(DownloadOutcome::DownloadedToDisk { path, version }) => {
-            println!("Paquete v{version} descargado en: {}", path.display());
+        Ok(DownloadOutcome::Installed {
+            version,
+            install_dir,
+            launch_target,
+            launched_installer,
+        }) => {
+            if launched_installer {
+                println!("Instalador nativo v{version} iniciado.");
+            } else {
+                println!("{app_name} v{version} instalado en: {}", install_dir.display());
+                if let Some(exe) = launch_target {
+                    println!("Ejecutable principal: {}", exe.display());
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("Error descargando paquete: {err}");
+            eprintln!("Error instalando paquete: {err}");
             ExitCode::from(1)
         }
     }

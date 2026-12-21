@@ -9,8 +9,8 @@ use gpui::{
 use gpui_platform::application;
 use velopack::UpdateInfo;
 
-use crate::config::{APP_AUTHOR, APP_NAME, AppConfig, CHANNELS, format_bytes};
-use crate::updater::{CheckOutcome, DownloadOutcome, InstallMode, SetupEngine};
+use crate::config::{AppConfig, BASE_CHANNELS, base_channel_name, format_bytes};
+use crate::updater::{CheckOutcome, DownloadOutcome, InstallMode, SetupEngine, launch_target};
 
 // --- Paleta oscura minimalista ---
 const BG_WINDOW: u32 = 0x0B0D12;
@@ -55,9 +55,11 @@ enum SetupState {
     ReadyToApply {
         info: Box<UpdateInfo>,
     },
-    Downloaded {
-        path: PathBuf,
+    Installed {
         version: String,
+        install_dir: PathBuf,
+        launch_target: Option<PathBuf>,
+        launched_installer: bool,
     },
     UpToDate {
         current_version: String,
@@ -93,11 +95,11 @@ impl SetupWindow {
         )
     }
 
-    fn select_channel(&mut self, channel: &str, cx: &mut Context<Self>) {
-        if self.is_busy() || self.config.channel == channel {
+    fn select_channel(&mut self, base_channel: &str, cx: &mut Context<Self>) {
+        if self.is_busy() || base_channel_name(&self.config.channel) == base_channel {
             return;
         }
-        self.config.channel = channel.to_string();
+        self.config.set_channel(base_channel);
         self.state = SetupState::Idle;
         cx.notify();
     }
@@ -155,7 +157,7 @@ impl SetupWindow {
 
         std::thread::spawn(move || {
             let engine = SetupEngine::new(config);
-            let result = engine.download(&info, Some(prog_tx));
+            let result = engine.download_and_prepare(&info, Some(prog_tx));
             let _ = event_tx.send(WorkerEvent::DownloadDone(result));
         });
 
@@ -165,6 +167,13 @@ impl SetupWindow {
     fn apply_update(&mut self, info: Box<UpdateInfo>, cx: &mut Context<Self>) {
         let engine = SetupEngine::new(self.config.clone());
         if let Err(err) = engine.apply_and_restart(&info) {
+            self.state = SetupState::Error(err);
+            cx.notify();
+        }
+    }
+
+    fn open_installed_app(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        if let Err(err) = launch_target(&target) {
             self.state = SetupState::Error(err);
             cx.notify();
         }
@@ -242,8 +251,18 @@ impl SetupWindow {
             WorkerEvent::DownloadDone(Ok(DownloadOutcome::ReadyToApply { info })) => {
                 self.state = SetupState::ReadyToApply { info };
             }
-            WorkerEvent::DownloadDone(Ok(DownloadOutcome::DownloadedToDisk { path, version })) => {
-                self.state = SetupState::Downloaded { path, version };
+            WorkerEvent::DownloadDone(Ok(DownloadOutcome::Installed {
+                version,
+                install_dir,
+                launch_target,
+                launched_installer,
+            })) => {
+                self.state = SetupState::Installed {
+                    version,
+                    install_dir,
+                    launch_target,
+                    launched_installer,
+                };
             }
             WorkerEvent::DownloadDone(Err(err)) => {
                 self.state = SetupState::Error(err);
@@ -256,10 +275,16 @@ impl SetupWindow {
             SetupState::Idle => ("Listo", rgb(BG_SUBTLE), rgb(TEXT_SECONDARY)),
             SetupState::Checking => ("Buscando", rgb(0x162440), rgb(ACCENT_BLUE)),
             SetupState::Available { .. } => ("Disponible", rgb(0x162440), rgb(ACCENT_BLUE)),
-            SetupState::Downloading { .. } => ("Descargando", rgb(0x162440), rgb(ACCENT_BLUE)),
-            SetupState::ReadyToApply { .. } => ("Listo para aplicar", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN)),
-            SetupState::Downloaded { .. } => ("Descargado", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN)),
-            SetupState::UpToDate { .. } => ("Actualizado", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN)),
+            SetupState::Downloading { .. } => ("Instalando", rgb(0x162440), rgb(ACCENT_BLUE)),
+            SetupState::ReadyToApply { .. } => {
+                ("Listo para aplicar", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN))
+            }
+            SetupState::Installed { .. } => {
+                ("Instalado", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN))
+            }
+            SetupState::UpToDate { .. } => {
+                ("Actualizado", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN))
+            }
             SetupState::FeedEmpty => ("Sin releases", rgb(ACCENT_AMBER_BG), rgb(ACCENT_AMBER)),
             SetupState::Error(_) => ("Error", rgb(ACCENT_RED_BG), rgb(ACCENT_RED)),
         }
@@ -267,6 +292,14 @@ impl SetupWindow {
 
     fn render_header(&self) -> impl IntoElement {
         let (badge_label, badge_bg, badge_fg) = self.status_badge();
+        let monogram: String = self
+            .config
+            .product
+            .app_id
+            .chars()
+            .take(3)
+            .collect::<String>()
+            .to_uppercase();
 
         div()
             .flex()
@@ -290,7 +323,7 @@ impl SetupWindow {
                             .justify_center()
                             .text_sm()
                             .text_color(rgb(0xFFFFFF))
-                            .child("TFL"),
+                            .child(monogram),
                     )
                     .child(
                         div()
@@ -301,7 +334,7 @@ impl SetupWindow {
                                 div()
                                     .text_lg()
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .child(format!("{APP_NAME} Setup")),
+                                    .child(format!("{} Setup", self.config.product.app_name)),
                             )
                             .child(
                                 div()
@@ -332,10 +365,15 @@ impl SetupWindow {
         };
 
         let is_busy = self.is_busy();
-        let active_channel = self.config.channel.clone();
+        let active_base = base_channel_name(&self.config.channel).to_string();
+        let prerelease_tag = if self.config.effective_include_prereleases() {
+            " · pre-releases"
+        } else {
+            ""
+        };
 
-        let channel_buttons = CHANNELS.iter().map(|&ch| {
-            let selected = active_channel == ch;
+        let channel_buttons = BASE_CHANNELS.iter().map(|&ch| {
+            let selected = active_base == ch;
             let ch_owned = ch.to_string();
             div()
                 .id(SharedString::from(format!("channel-{ch}")))
@@ -360,7 +398,8 @@ impl SetupWindow {
                     rgb(TEXT_SECONDARY)
                 })
                 .when(!is_busy, |el| {
-                    el.cursor_pointer().hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                    el.cursor_pointer()
+                        .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_channel(&ch_owned, cx);
@@ -405,7 +444,7 @@ impl SetupWindow {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("CANAL"),
+                                    .child(format!("CANAL ({}{})", self.config.channel, prerelease_tag)),
                             )
                             .child(div().flex().gap_1().children(channel_buttons)),
                     ),
@@ -420,6 +459,15 @@ impl SetupWindow {
                     .bg(rgb(BG_WINDOW))
                     .border_1()
                     .border_color(rgb(BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(format!(
+                                "App: {} ({})",
+                                self.config.product.app_id, self.config.product.main_exe
+                            )),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -456,10 +504,10 @@ impl SetupWindow {
                     div()
                         .text_xs()
                         .text_color(rgb(TEXT_SECONDARY))
-                        .child(
-                            "Pulsa «Buscar versión» para consultar el feed de Velopack \
-                             del canal seleccionado.",
-                        ),
+                        .child(format!(
+                            "Pulsa «Buscar versión» para consultar el feed «{}» en Velopack.",
+                            self.config.channel
+                        )),
                 ),
 
             SetupState::Checking => div()
@@ -533,7 +581,7 @@ impl SetupWindow {
             } => {
                 let pct = (*percent).clamp(0, 100);
                 let action_label = if *is_fresh_install {
-                    "Descargando instalador"
+                    "Instalando"
                 } else {
                     "Descargando actualización"
                 };
@@ -595,27 +643,40 @@ impl SetupWindow {
                         .child("Pulsa «Aplicar y reiniciar» para completar la actualización."),
                 ),
 
-            SetupState::Downloaded { path, version } => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_4()
-                .rounded_md()
-                .bg(rgb(ACCENT_GREEN_BG))
-                .border_1()
-                .border_color(rgb(ACCENT_GREEN))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(ACCENT_GREEN))
-                        .child(format!("Paquete v{version} descargado correctamente")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(format!("Guardado en: {}", path.display())),
-                ),
+            SetupState::Installed {
+                version,
+                install_dir,
+                launched_installer,
+                ..
+            } => {
+                let title = if *launched_installer {
+                    format!("Instalador v{version} iniciado")
+                } else {
+                    format!("{} v{version} instalado", self.config.product.app_name)
+                };
+                let detail = if *launched_installer {
+                    "Sigue los pasos del asistente nativo para terminar la instalación.".to_string()
+                } else {
+                    format!("Ubicación: {}", install_dir.display())
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_4()
+                    .rounded_md()
+                    .bg(rgb(ACCENT_GREEN_BG))
+                    .border_1()
+                    .border_color(rgb(ACCENT_GREEN))
+                    .child(div().text_sm().text_color(rgb(ACCENT_GREEN)).child(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(detail),
+                    )
+            }
 
             SetupState::UpToDate { current_version } => div()
                 .flex()
@@ -636,7 +697,10 @@ impl SetupWindow {
                     div()
                         .text_xs()
                         .text_color(rgb(TEXT_SECONDARY))
-                        .child(format!("{APP_NAME} v{current_version} ya está actualizado.")),
+                        .child(format!(
+                            "{} v{current_version} ya está actualizado.",
+                            self.config.product.app_name
+                        )),
                 ),
 
             SetupState::FeedEmpty => div()
@@ -720,7 +784,7 @@ impl SetupWindow {
                 let info_clone = info.clone();
                 let fresh = *is_fresh_install;
                 let label = if fresh {
-                    "Descargar e instalar"
+                    "Instalar"
                 } else {
                     "Descargar actualización"
                 };
@@ -748,7 +812,7 @@ impl SetupWindow {
                 .bg(rgb(BG_SUBTLE))
                 .text_sm()
                 .text_color(rgb(TEXT_MUTED))
-                .child("Descargando..."),
+                .child("Instalando..."),
 
             SetupState::ReadyToApply { info } => {
                 let info_clone = info.clone();
@@ -768,7 +832,30 @@ impl SetupWindow {
                     .child("Aplicar y reiniciar")
             }
 
-            SetupState::Downloaded { .. }
+            SetupState::Installed {
+                launch_target: Some(target),
+                launched_installer: false,
+                ..
+            } => {
+                let target_clone = target.clone();
+                let label = format!("Abrir {}", self.config.product.app_name);
+                div()
+                    .id("btn-launch")
+                    .px_4()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(ACCENT_GREEN))
+                    .hover(|s| s.opacity(0.9))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(0x0B0D12))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_installed_app(target_clone.clone(), cx);
+                    }))
+                    .child(label)
+            }
+
+            SetupState::Installed { .. }
             | SetupState::UpToDate { .. }
             | SetupState::FeedEmpty => div()
                 .id("btn-recheck")
@@ -808,7 +895,11 @@ impl SetupWindow {
                 div()
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child(format!("{APP_AUTHOR} · v{}", env!("CARGO_PKG_VERSION"))),
+                    .child(format!(
+                        "{} · v{}",
+                        self.config.product.author,
+                        env!("CARGO_PKG_VERSION")
+                    )),
             )
             .child(
                 div()
@@ -889,7 +980,7 @@ fn render_progress_bar(percent: i16, indeterminate_style: bool) -> impl IntoElem
 /// Arranca la ventana principal de GPUI.
 pub fn run_gui(config: AppConfig) {
     application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(640.0), px(440.0)), cx);
+        let bounds = Bounds::centered(None, size(px(640.0), px(460.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
