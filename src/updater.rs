@@ -250,7 +250,16 @@ impl SetupEngine {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_velopack_setup(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+        .is_some_and(|name| name.ends_with("-setup.exe") || name.ends_with("setup.exe"))
+}
+
 /// Lanza un ejecutable instalado o un instalador nativo sin bloquear el hilo de UI.
+/// En Windows, pasa `--silent` a los `*Setup.exe` de Velopack para evitar su ventana genérica.
 pub fn launch_target(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -268,8 +277,13 @@ pub fn launch_target(path: &Path) -> Result<(), String> {
         }
     }
 
-    Command::new(path)
-        .spawn()
+    let mut cmd = Command::new(path);
+    #[cfg(target_os = "windows")]
+    if is_windows_velopack_setup(path) {
+        cmd.arg("--silent");
+    }
+
+    cmd.spawn()
         .map_err(|err| format!("No se pudo iniciar '{}': {err}", path.display()))?;
     Ok(())
 }
@@ -857,5 +871,19 @@ mod tests {
         let (_, picked) =
             select_github_native_installer(&assets, "TFLClient", channel).expect("should match");
         assert_eq!(picked, beta_name);
+    }
+
+    #[test]
+    fn detects_windows_velopack_setup_exe() {
+        assert!(is_windows_velopack_setup(Path::new(
+            "TFLClient-win-beta-Setup.exe"
+        )));
+        assert!(is_windows_velopack_setup(Path::new(
+            "/tmp/packages/Setup.exe"
+        )));
+        assert!(!is_windows_velopack_setup(Path::new("tflclient-gpui.exe")));
+        assert!(!is_windows_velopack_setup(Path::new(
+            "TFLClient-linux-beta.AppImage"
+        )));
     }
 }

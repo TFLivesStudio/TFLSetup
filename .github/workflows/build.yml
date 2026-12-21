@@ -1,0 +1,111 @@
+name: Build TFLSetup
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Stage Windows artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/tfl-setup.exe dist/TFLSetup-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TFLSetup-windows-x64
+          path: dist/TFLSetup-windows-x64.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libssl-dev libdbus-1-dev \
+            libfontconfig1-dev libfreetype6-dev libvulkan-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Stage Linux artifact
+        run: |
+          mkdir -p dist
+          cp target/release/tfl-setup dist/TFLSetup-linux-x64
+          chmod +x dist/TFLSetup-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TFLSetup-linux-x64
+          path: dist/TFLSetup-linux-x64
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Stage macOS artifact
+        run: |
+          mkdir -p dist
+          cp target/release/tfl-setup dist/TFLSetup-macos-arm64
+          chmod +x dist/TFLSetup-macos-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TFLSetup-macos-arm64
+          path: dist/TFLSetup-macos-arm64
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          files=()
+          while IFS= read -r -d '' f; do
+            files+=("$f")
+          done < <(find artifacts -type f -print0)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No artifacts found" >&2
+            exit 1
+          fi
+          gh release create "$TAG" "${files[@]}" \
+            --title "TFLSetup $TAG" \
+            --notes "Instalador oficial de TFLives Studio con frontend Dark Pixel en GPUI (escena Eldervale 4.1) y motor Velopack. Selecciona el canal **beta** para instalar **TFL Client v0.16.0-gpui.1**." \
+            --prerelease
