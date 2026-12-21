@@ -106,6 +106,7 @@ jobs:
             exit 1
           fi
           gh release create "$TAG" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "TFLSetup $TAG" \
             --notes "Instalador oficial de TFLives Studio con frontend Dark Pixel en GPUI (escena Eldervale 4.1) y motor Velopack. Selecciona el canal **beta** para instalar **TFL Client v0.16.0-gpui.1**." \
             --prerelease
