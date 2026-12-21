@@ -1,0 +1,24 @@
+[package]
+name = "tfl-setup"
+version = "0.1.0"
+edition = "2024"
+description = "Instalador y actualizador oficial de TFL Client con Velopack y GPUI."
+license = "MIT"
+repository = "https://github.com/TFLivesStudio/TFLSetup"
+
+[[bin]]
+name = "tfl-setup"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+velopack = { version = "1.2.161", features = ["public-utils"] }
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
