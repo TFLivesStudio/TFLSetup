@@ -4,7 +4,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
+use serde::Deserialize;
 use velopack::bundle::Manifest;
+use velopack::download::{self, HttpHeader, HttpOptions};
 use velopack::sources::{self, UpdateSource};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackAsset};
 use zip::ZipArchive;
@@ -161,7 +163,7 @@ impl SetupEngine {
 
         let version = info.TargetFullRelease.Version.clone();
 
-        // Si el usuario apunta a un directorio local con instalador nativo de Velopack, preferirlo.
+        // 1. Si el usuario apunta a un directorio local con instalador nativo de Velopack, preferirlo.
         if let Some(native_installer) = find_local_native_installer(&self.config) {
             if let Some(tx) = &progress {
                 let _ = tx.send(60);
@@ -173,6 +175,37 @@ impl SetupEngine {
             return Ok(outcome);
         }
 
+        // 2. En GitHub Releases, preferir el instalador nativo de la plataforma
+        // (*Setup.exe, .AppImage, .pkg/.dmg) para que cree accesos directos y desinstalador.
+        if is_github_url(self.config.source.trim()) {
+            match try_download_github_native_installer(
+                &self.config,
+                &version,
+                progress.clone(),
+            ) {
+                Ok(Some(downloaded_installer)) => {
+                    let outcome =
+                        install_native_artifact(&downloaded_installer, &self.config, &version)?;
+                    if let Some(tx) = &progress {
+                        let _ = tx.send(100);
+                    }
+                    return Ok(outcome);
+                }
+                Ok(None) => {
+                    log::info!(
+                        "No se encontró instalador nativo en GitHub Releases para {}; usando paquete .nupkg.",
+                        self.config.channel
+                    );
+                }
+                Err(err) => {
+                    log::warn!(
+                        "No se pudo consultar/descargar el instalador nativo en GitHub ({err}); usando fallback .nupkg."
+                    );
+                }
+            }
+        }
+
+        // 3. Fallback: descargar el paquete Full (.nupkg) y extraerlo en `<install_dir>/current/`.
         let source = build_source(&self.config);
         let packages_dir = self.config.install_dir.join("packages");
         fs::create_dir_all(&packages_dir)
@@ -239,6 +272,167 @@ pub fn launch_target(path: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|err| format!("No se pudo iniciar '{}': {err}", path.display()))?;
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: Option<String>,
+    name: Option<String>,
+    prerelease: bool,
+    published_at: Option<String>,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GithubAsset {
+    name: Option<String>,
+    browser_download_url: Option<String>,
+}
+
+fn github_releases_api_url(repo_url: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(repo_url.trim().trim_end_matches('/'))
+        .map_err(|err| format!("URL de GitHub inválida '{repo_url}': {err}"))?;
+    let path = parsed.path().trim_end_matches('/');
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segments.len() < 2 || segments[0].is_empty() || segments[1].is_empty() {
+        return Err(format!(
+            "URL de repositorio GitHub incompleta (se esperaba https://github.com/owner/repo): '{repo_url}'"
+        ));
+    }
+    Ok(format!(
+        "https://api.github.com/repos/{}/{}/releases?per_page=15&page=1",
+        segments[0], segments[1]
+    ))
+}
+
+fn select_github_native_installer<'a>(
+    assets: &'a [GithubAsset],
+    app_id: &str,
+    channel: &str,
+) -> Option<(&'a GithubAsset, String)> {
+    let app_id_lower = app_id.to_ascii_lowercase();
+    let channel_lower = channel.to_ascii_lowercase();
+
+    let mut best: Option<(&GithubAsset, String, u8)> = None;
+    for asset in assets {
+        let Some(raw_name) = asset.name.as_deref() else {
+            continue;
+        };
+        let Some(dl_url) = asset.browser_download_url.as_deref() else {
+            continue;
+        };
+        if dl_url.trim().is_empty() {
+            continue;
+        }
+        let lower = raw_name.to_ascii_lowercase();
+        if !is_native_installer_for_current_os(&lower) {
+            continue;
+        }
+        let Ok(safe_name) = sanitize_asset_filename(raw_name) else {
+            continue;
+        };
+
+        let mut score: u8 = 1;
+        if lower.contains(&app_id_lower) {
+            score += 2;
+        }
+        if lower.contains(&channel_lower) {
+            score += 4;
+        }
+
+        if best
+            .as_ref()
+            .is_none_or(|(_, _, best_score)| score > *best_score)
+        {
+            best = Some((asset, safe_name, score));
+        }
+    }
+
+    best.map(|(asset, name, _)| (asset, name))
+}
+
+fn try_download_github_native_installer(
+    config: &AppConfig,
+    target_version: &str,
+    progress: Option<Sender<i16>>,
+) -> Result<Option<PathBuf>, String> {
+    let api_url = github_releases_api_url(&config.source)?;
+    let options = HttpOptions {
+        Headers: vec![
+            HttpHeader {
+                Name: "Accept".to_string(),
+                Value: "application/vnd.github.v3+json".to_string(),
+            },
+            HttpHeader {
+                Name: "User-Agent".to_string(),
+                Value: format!("TFLSetup/{}", env!("CARGO_PKG_VERSION")),
+            },
+        ],
+        TimeoutMilliseconds: 30_000,
+    };
+
+    let json = download::download_url_as_string(&api_url, Some(&options))
+        .map_err(|err| format!("Error consultando GitHub Releases: {err}"))?;
+    let mut releases: Vec<GithubRelease> = serde_json::from_str(&json)
+        .map_err(|err| format!("Respuesta JSON inválida de GitHub Releases: {err}"))?;
+
+    if !config.effective_include_prereleases() {
+        releases.retain(|r| !r.prerelease);
+    }
+    releases.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+
+    let clean_target = target_version.trim_start_matches('v').to_ascii_lowercase();
+    let release = releases
+        .iter()
+        .find(|r| {
+            let tag = r.tag_name.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let name = r.name.as_deref().unwrap_or_default().to_ascii_lowercase();
+            tag.contains(&clean_target) || name.contains(&clean_target)
+        })
+        .or_else(|| releases.first());
+
+    let Some(release) = release else {
+        return Ok(None);
+    };
+
+    let Some((asset, safe_name)) =
+        select_github_native_installer(&release.assets, &config.product.app_id, &config.channel)
+    else {
+        return Ok(None);
+    };
+    let dl_url = asset
+        .browser_download_url
+        .as_deref()
+        .ok_or_else(|| "El asset nativo no tiene browser_download_url.".to_string())?;
+
+    let packages_dir = config.install_dir.join("packages");
+    fs::create_dir_all(&packages_dir)
+        .map_err(|err| format!("No se pudo crear '{}': {err}", packages_dir.display()))?;
+    let target_path = packages_dir.join(safe_name);
+    let partial_path = target_path.with_extension("partial");
+
+    log::info!(
+        "Descargando instalador nativo desde GitHub Releases: {}",
+        dl_url
+    );
+    let dl_options = HttpOptions {
+        Headers: vec![HttpHeader {
+            Name: "User-Agent".to_string(),
+            Value: format!("TFLSetup/{}", env!("CARGO_PKG_VERSION")),
+        }],
+        TimeoutMilliseconds: 0,
+    };
+    download::download_url_to_file(dl_url, &partial_path, Some(&dl_options), move |p| {
+        if let Some(tx) = &progress {
+            let _ = tx.send(p);
+        }
+    })
+    .map_err(|err| format!("Error descargando instalador nativo: {err}"))?;
+
+    fs::rename(&partial_path, &target_path)
+        .map_err(|err| format!("No se pudo finalizar el instalador descargado: {err}"))?;
+
+    Ok(Some(target_path))
 }
 
 /// Busca un instalador nativo generado por `vpk pack` dentro de una fuente local (`FileSource`).
@@ -608,5 +802,60 @@ mod tests {
 
         let latest = find_latest_full_asset(&assets).unwrap();
         assert_eq!(latest.FileName, "latest.nupkg");
+    }
+
+    #[test]
+    fn builds_github_releases_api_url() {
+        assert_eq!(
+            github_releases_api_url("https://github.com/TFLivesStudio/TFLClient").unwrap(),
+            "https://api.github.com/repos/TFLivesStudio/TFLClient/releases?per_page=15&page=1"
+        );
+        assert_eq!(
+            github_releases_api_url("https://github.com/TFLivesStudio/TFLClient/").unwrap(),
+            "https://api.github.com/repos/TFLivesStudio/TFLClient/releases?per_page=15&page=1"
+        );
+        assert!(github_releases_api_url("https://github.com/only-owner").is_err());
+    }
+
+    #[test]
+    fn selects_channel_matching_native_installer_asset() {
+        let (stable_name, beta_name, channel) = if cfg!(target_os = "windows") {
+            (
+                "TFLClient-win-stable-Setup.exe",
+                "TFLClient-win-beta-Setup.exe",
+                "win-beta",
+            )
+        } else if cfg!(target_os = "macos") {
+            (
+                "TFLClient-osx-stable.pkg",
+                "TFLClient-osx-beta.pkg",
+                "osx-beta",
+            )
+        } else {
+            (
+                "TFLClient-linux-stable.AppImage",
+                "TFLClient-linux-beta.AppImage",
+                "linux-beta",
+            )
+        };
+
+        let assets = vec![
+            GithubAsset {
+                name: Some("TFLClient-1.0.0-full.nupkg".into()),
+                browser_download_url: Some("https://example.com/full.nupkg".into()),
+            },
+            GithubAsset {
+                name: Some(stable_name.into()),
+                browser_download_url: Some("https://example.com/stable".into()),
+            },
+            GithubAsset {
+                name: Some(beta_name.into()),
+                browser_download_url: Some("https://example.com/beta".into()),
+            },
+        ];
+
+        let (_, picked) =
+            select_github_native_installer(&assets, "TFLClient", channel).expect("should match");
+        assert_eq!(picked, beta_name);
     }
 }
