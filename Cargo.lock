@@ -5113,10 +5113,13 @@ dependencies = [
 name = "tfl-setup"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "env_logger",
  "gpui",
  "gpui_platform",
+ "image",
  "log",
+ "smallvec",
  "velopack",
  "zip",
 ]

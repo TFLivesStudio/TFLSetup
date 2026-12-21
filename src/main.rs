@@ -1,7 +1,11 @@
 mod cli;
 mod config;
+mod scene;
+mod scene_data;
+mod theme;
 mod ui;
 mod updater;
+mod visual;
 
 use std::process::ExitCode;
 
@@ -119,7 +123,10 @@ fn run_cli_update(config: config::AppConfig) -> ExitCode {
             if launched_installer {
                 println!("Instalador nativo v{version} iniciado.");
             } else {
-                println!("{app_name} v{version} instalado en: {}", install_dir.display());
+                println!(
+                    "{app_name} v{version} instalado en: {}",
+                    install_dir.display()
+                );
                 if let Some(exe) = launch_target {
                     println!("Ejecutable principal: {}", exe.display());
                 }

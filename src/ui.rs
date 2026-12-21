@@ -1,35 +1,22 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, Rgba, SharedString, Task, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
+    App, Bounds, Context, ObjectFit, SharedString, Task, Window, WindowBounds, WindowOptions, div,
+    img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 use velopack::UpdateInfo;
 
 use crate::config::{AppConfig, BASE_CHANNELS, base_channel_name, format_bytes};
+use crate::scene::Scene;
+use crate::theme::Palette;
 use crate::updater::{CheckOutcome, DownloadOutcome, InstallMode, SetupEngine, launch_target};
+use crate::visual::{self, Frame, icon};
 
-// --- Paleta oscura minimalista ---
-const BG_WINDOW: u32 = 0x0B0D12;
-const BG_CARD: u32 = 0x121620;
-const BG_SUBTLE: u32 = 0x1A2030;
-const BORDER_SUBTLE: u32 = 0x252D40;
-
-const TEXT_PRIMARY: u32 = 0xF3F6FC;
-const TEXT_SECONDARY: u32 = 0x9BA6BC;
-const TEXT_MUTED: u32 = 0x6B768C;
-
-const ACCENT_BLUE: u32 = 0x3B82F6;
-const ACCENT_BLUE_HOVER: u32 = 0x2563EB;
-const ACCENT_GREEN: u32 = 0x10B981;
-const ACCENT_GREEN_BG: u32 = 0x0D2B22;
-const ACCENT_AMBER: u32 = 0xF59E0B;
-const ACCENT_AMBER_BG: u32 = 0x2B210B;
-const ACCENT_RED: u32 = 0xEF4444;
-const ACCENT_RED_BG: u32 = 0x2D1316;
+const HERO_PHASE_OFFSET: f32 = 66.0;
 
 /// Mensajes enviados desde el hilo de trabajo de Velopack hacia la UI.
 enum WorkerEvent {
@@ -69,22 +56,53 @@ enum SetupState {
 }
 
 /// Vista raíz del instalador / actualizador en GPUI.
+/// En `TFLClient` usa el modo **Dark Pixel** oficial con la escena Eldervale animada.
 pub struct SetupWindow {
     config: AppConfig,
+    palette: Palette,
     mode: InstallMode,
     state: SetupState,
+    scene: Option<Scene>,
     _poll_task: Option<Task<()>>,
+    _scene_task: Option<Task<()>>,
 }
 
 impl SetupWindow {
-    pub fn new(config: AppConfig) -> Self {
+    pub fn new(config: AppConfig, cx: &mut Context<Self>) -> Self {
+        let palette = Palette::for_app_id(&config.product.app_id);
         let engine = SetupEngine::new(config.clone());
         let mode = engine.mode();
+        let scene = palette.pixel.then(|| Scene::new(HERO_PHASE_OFFSET));
+
+        let scene_task = if palette.pixel {
+            Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(85))
+                        .await;
+                    let ok = this.update(cx, |view, cx| {
+                        if let Some(scene) = &mut view.scene {
+                            scene.render_next(HERO_PHASE_OFFSET);
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         Self {
             config,
+            palette,
             mode,
             state: SetupState::Idle,
+            scene,
             _poll_task: None,
+            _scene_task: scene_task,
         }
     }
 
@@ -145,7 +163,6 @@ impl SetupWindow {
         let (prog_tx, prog_rx) = mpsc::channel::<i16>();
         let config = self.config.clone();
 
-        // Reenvía eventos de progreso de Velopack al canal único de la UI.
         let event_tx_prog = event_tx.clone();
         std::thread::spawn(move || {
             while let Ok(p) = prog_rx.recv() {
@@ -270,136 +287,178 @@ impl SetupWindow {
         }
     }
 
-    fn status_badge(&self) -> (&'static str, Rgba, Rgba) {
+    fn status_badge(&self) -> (&'static str, u32, u32) {
+        let p = self.palette;
         match &self.state {
-            SetupState::Idle => ("Listo", rgb(BG_SUBTLE), rgb(TEXT_SECONDARY)),
-            SetupState::Checking => ("Buscando", rgb(0x162440), rgb(ACCENT_BLUE)),
-            SetupState::Available { .. } => ("Disponible", rgb(0x162440), rgb(ACCENT_BLUE)),
-            SetupState::Downloading { .. } => ("Instalando", rgb(0x162440), rgb(ACCENT_BLUE)),
-            SetupState::ReadyToApply { .. } => {
-                ("Listo para aplicar", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN))
-            }
-            SetupState::Installed { .. } => {
-                ("Instalado", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN))
-            }
-            SetupState::UpToDate { .. } => {
-                ("Actualizado", rgb(ACCENT_GREEN_BG), rgb(ACCENT_GREEN))
-            }
-            SetupState::FeedEmpty => ("Sin releases", rgb(ACCENT_AMBER_BG), rgb(ACCENT_AMBER)),
-            SetupState::Error(_) => ("Error", rgb(ACCENT_RED_BG), rgb(ACCENT_RED)),
+            SetupState::Idle => ("LISTO", p.panel, p.secondary),
+            SetupState::Checking => ("BUSCANDO", 0x152542, p.accent),
+            SetupState::Available { .. } => ("DISPONIBLE", 0x152542, p.accent),
+            SetupState::Downloading { .. } => ("INSTALANDO", 0x152542, p.accent),
+            SetupState::ReadyToApply { .. } => ("LISTO", p.success_bg, p.success),
+            SetupState::Installed { .. } => ("INSTALADO", p.success_bg, p.success),
+            SetupState::UpToDate { .. } => ("AL DÍA", p.success_bg, p.success),
+            SetupState::FeedEmpty => ("SIN RELEASE", p.warning_bg, p.warning),
+            SetupState::Error(_) => ("ERROR", p.error_bg, p.error),
         }
     }
 
-    fn render_header(&self) -> impl IntoElement {
+    fn render_hero(&self) -> impl IntoElement {
+        let p = self.palette;
         let (badge_label, badge_bg, badge_fg) = self.status_badge();
-        let monogram: String = self
-            .config
-            .product
-            .app_id
-            .chars()
-            .take(3)
-            .collect::<String>()
-            .to_uppercase();
+        let mode_pill = match &self.mode {
+            InstallMode::Install => "INSTALADOR",
+            InstallMode::Update { .. } => "ACTUALIZADOR",
+        };
+
+        let title_font: SharedString = if p.pixel { "Nunito" } else { "Inter" }.into();
+        let pixel_font: SharedString = "Monocraft".into();
 
         div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .pb_4()
+            .relative()
+            .w_full()
+            .h(px(192.))
+            .overflow_hidden()
             .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(p.frame.edge))
+            // Escena pixel-art animada de Eldervale en modo Pixel.
+            .when_some(self.scene.as_ref(), |el, scene| {
+                el.child(
+                    img(scene.image.clone())
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+            })
+            .when(self.scene.is_none(), |el| el.bg(rgb(p.workspace)))
+            // Velo oscuro inferior para máxima legibilidad del título.
             .child(
                 div()
+                    .absolute()
+                    .inset_0()
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(0x0a0d1560), 0.0),
+                        linear_color_stop(rgba(0x0a0d15e8), 1.0),
+                    )),
+            )
+            // Contenido superpuesto.
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .p_5()
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .justify_between()
+                    // Fila superior: etiqueta de modo y badge de estado.
                     .child(
                         div()
-                            .size(px(40.0))
-                            .rounded_lg()
-                            .bg(rgb(ACCENT_BLUE))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .text_color(rgb(0xFFFFFF))
-                            .child(monogram),
+                            .justify_between()
+                            .child(
+                                p.surface_outlined(0x0b101b, p.frame.edge, false)
+                                    .px_2p5()
+                                    .py_1()
+                                    .text_size(px(10.))
+                                    .font_family(if p.pixel {
+                                        pixel_font.clone()
+                                    } else {
+                                        "Inter".into()
+                                    })
+                                    .text_color(rgb(p.secondary))
+                                    .child(mode_pill),
+                            )
+                            .child(
+                                p.surface_outlined(badge_bg, badge_fg, false)
+                                    .px_2p5()
+                                    .py_1()
+                                    .text_size(px(10.))
+                                    .font_family(if p.pixel {
+                                        pixel_font.clone()
+                                    } else {
+                                        "Inter".into()
+                                    })
+                                    .text_color(rgb(badge_fg))
+                                    .child(badge_label),
+                            ),
                     )
+                    // Fila inferior: logo oficial de 4 rombos + título.
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap_3p5()
                             .child(
-                                div()
-                                    .text_lg()
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(format!("{} Setup", self.config.product.app_name)),
+                                p.key(p.elevated, p.frame)
+                                    .size(px(52.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("logo", 28., p.text)),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("Instalador y actualizador · Velopack"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .font_family(title_font)
+                                            .text_size(px(26.))
+                                            .text_color(rgb(p.text))
+                                            .child(format!("{} Setup", self.config.product.app_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(p.secondary))
+                                            .child(if p.pixel {
+                                                "TFLives Studio · Modo Pixel · Velopack"
+                                            } else {
+                                                "Instalador y actualizador oficial · Velopack"
+                                            }),
+                                    ),
                             ),
                     ),
             )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .bg(badge_bg)
-                    .text_xs()
-                    .text_color(badge_fg)
-                    .child(badge_label),
-            )
     }
 
-    fn render_metadata_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode_text = match &self.mode {
-            InstallMode::Install => "Instalación nueva".to_string(),
-            InstallMode::Update { current_version } => {
-                format!("Actualización (actual v{current_version})")
-            }
-        };
-
+    fn render_top_cards(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
         let is_busy = self.is_busy();
         let active_base = base_channel_name(&self.config.channel).to_string();
-        let prerelease_tag = if self.config.effective_include_prereleases() {
-            " · pre-releases"
+        let mode_text = match &self.mode {
+            InstallMode::Install => "Instalación limpia".to_string(),
+            InstallMode::Update { current_version } => format!("Actual: v{current_version}"),
+        };
+        let pre_tag = if self.config.effective_include_prereleases() {
+            " · pre-release"
         } else {
             ""
         };
 
-        let channel_buttons = BASE_CHANNELS.iter().map(|&ch| {
+        let channel_keys = BASE_CHANNELS.iter().map(|&ch| {
             let selected = active_base == ch;
             let ch_owned = ch.to_string();
-            div()
+            let frame = if selected {
+                Frame {
+                    edge: p.frame.edge,
+                    high: 0x7cb0ff,
+                    low: 0x1d4ed8,
+                }
+            } else {
+                p.frame
+            };
+            p.key(if selected { p.accent } else { p.elevated }, frame)
                 .id(SharedString::from(format!("channel-{ch}")))
                 .px_3()
                 .py_1()
-                .rounded_md()
-                .text_xs()
-                .border_1()
-                .border_color(if selected {
-                    rgb(ACCENT_BLUE)
-                } else {
-                    rgb(BORDER_SUBTLE)
-                })
-                .bg(if selected {
-                    rgb(0x162440)
-                } else {
-                    rgb(BG_SUBTLE)
-                })
-                .text_color(if selected {
-                    rgb(TEXT_PRIMARY)
-                } else {
-                    rgb(TEXT_SECONDARY)
-                })
+                .text_size(px(11.))
+                .text_color(rgb(if selected { p.accent_fg } else { p.secondary }))
                 .when(!is_busy, |el| {
-                    el.cursor_pointer()
-                        .hover(|s| s.border_color(rgb(ACCENT_BLUE)))
+                    el.cursor_pointer().hover(|s| s.opacity(0.92))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_channel(&ch_owned, cx);
@@ -409,123 +468,167 @@ impl SetupWindow {
 
         div()
             .flex()
-            .flex_col()
             .gap_3()
+            // Tarjeta izquierda: App y modo.
+            .child(
+                p.surface(p.panel, false)
+                    .flex_1()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(10.))
+                            .text_color(rgb(p.muted))
+                            .child(icon("layers", 13., p.muted))
+                            .child("ENTORNO DETECTADO"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(rgb(p.text))
+                            .child(mode_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.secondary))
+                            .child(format!(
+                                "{} · {}",
+                                self.config.product.app_id, self.config.product.main_exe
+                            )),
+                    ),
+            )
+            // Tarjeta derecha: Canal Velopack con teclas biseladas.
+            .child(
+                p.surface(p.panel, false)
+                    .flex_1()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(p.muted))
+                                    .child(icon("hard-drive", 13., p.muted))
+                                    .child("CANAL DE RELEASES"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(p.accent))
+                                    .child(format!("{}{}", self.config.channel, pre_tag)),
+                            ),
+                    )
+                    .child(div().flex().gap_1p5().children(channel_keys)),
+            )
+    }
+
+    fn render_paths_strip(&self) -> impl IntoElement {
+        let p = self.palette;
+        p.surface(p.input, false)
+            .px_3()
+            .py_2p5()
+            .flex()
+            .flex_col()
+            .gap_1p5()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("MODO DETECTADO"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(mode_text),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(format!("CANAL ({}{})", self.config.channel, prerelease_tag)),
-                            )
-                            .child(div().flex().gap_1().children(channel_buttons)),
-                    ),
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child(icon("globe", 13., p.muted))
+                    .child(format!("Fuente: {}", self.config.source)),
             )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(BG_WINDOW))
-                    .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!(
-                                "App: {} ({})",
-                                self.config.product.app_id, self.config.product.main_exe
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!("Fuente: {}", self.config.source)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!("Destino: {}", self.config.install_dir.display())),
-                    ),
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child(icon("folder", 13., p.muted))
+                    .child(format!("Destino: {}", self.config.install_dir.display())),
             )
     }
 
     fn render_status_panel(&self) -> impl IntoElement {
+        let p = self.palette;
         match &self.state {
-            SetupState::Idle => div()
-                .flex()
-                .flex_col()
-                .gap_1()
+            SetupState::Idle => p
+                .surface(p.panel, false)
                 .p_4()
-                .rounded_md()
-                .bg(rgb(BG_SUBTLE))
-                .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .gap_3()
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child("Listo para comprobar releases"),
+                    p.key(p.elevated, p.frame)
+                        .size(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("search", 16., p.accent)),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(format!(
-                            "Pulsa «Buscar versión» para consultar el feed «{}» en Velopack.",
-                            self.config.channel
-                        )),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(p.text))
+                                .child("Todo listo para comprobar versiones"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.secondary))
+                                .child(format!(
+                                    "Pulsa «Buscar versión» para consultar el canal «{}» en Velopack.",
+                                    self.config.channel
+                                )),
+                        ),
                 ),
 
-            SetupState::Checking => div()
+            SetupState::Checking => p
+                .surface(p.panel, false)
+                .p_4()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_md()
-                .bg(rgb(BG_SUBTLE))
-                .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .gap_2p5()
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(13.))
+                        .text_color(rgb(p.text))
+                        .child(icon("history", 15., p.accent))
                         .child("Consultando feed de Velopack..."),
                 )
-                .child(render_progress_bar(35, true)),
+                .child(visual::progress_bar(
+                    p.pixel,
+                    38,
+                    p.accent,
+                    p.input,
+                    p.frame.edge,
+                )),
 
             SetupState::Available {
                 info,
@@ -533,43 +636,48 @@ impl SetupWindow {
             } => {
                 let asset = &info.TargetFullRelease;
                 let heading = if *is_fresh_install {
-                    format!("Versión disponible para instalar: v{}", asset.Version)
+                    format!("Versión lista para instalar: v{}", asset.Version)
                 } else {
                     format!("Actualización disponible: v{}", asset.Version)
                 };
                 let notes = if asset.NotesMarkdown.trim().is_empty() {
                     format!("Paquete: {} ({})", asset.FileName, format_bytes(asset.Size))
                 } else {
-                    let preview: String = asset.NotesMarkdown.trim().chars().take(180).collect();
-                    preview
+                    asset.NotesMarkdown.trim().chars().take(160).collect()
                 };
 
-                div()
+                p.surface_outlined(0x142038, p.accent, false)
+                    .p_4()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .p_4()
-                    .rounded_md()
-                    .bg(rgb(0x131D30))
-                    .border_1()
-                    .border_color(rgb(ACCENT_BLUE))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(heading))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(ACCENT_BLUE))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(p.text))
+                                    .child(icon("download", 15., p.accent))
+                                    .child(heading),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Monocraft")
+                                    .text_size(px(11.))
+                                    .text_color(rgb(p.accent))
                                     .child(format_bytes(asset.Size)),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_size(px(11.))
+                            .text_color(rgb(p.secondary))
                             .child(notes),
                     )
             }
@@ -585,15 +693,11 @@ impl SetupWindow {
                 } else {
                     "Descargando actualización"
                 };
-                div()
+                p.surface(p.panel, false)
+                    .p_4()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_4()
-                    .rounded_md()
-                    .bg(rgb(BG_SUBTLE))
-                    .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .gap_2p5()
                     .child(
                         div()
                             .flex()
@@ -601,8 +705,12 @@ impl SetupWindow {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(p.text))
+                                    .child(icon("download", 15., p.accent))
                                     .child(format!(
                                         "{action_label} v{}...",
                                         info.TargetFullRelease.Version
@@ -610,37 +718,48 @@ impl SetupWindow {
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(ACCENT_BLUE))
+                                    .font_family("Monocraft")
+                                    .text_size(px(12.))
+                                    .text_color(rgb(p.accent))
                                     .child(format!("{pct}%")),
                             ),
                     )
-                    .child(render_progress_bar(pct, false))
+                    .child(visual::progress_bar(
+                        p.pixel,
+                        pct,
+                        p.accent,
+                        p.input,
+                        p.frame.edge,
+                    ))
             }
 
-            SetupState::ReadyToApply { info } => div()
-                .flex()
-                .flex_col()
-                .gap_1()
+            SetupState::ReadyToApply { info } => p
+                .surface_outlined(p.success_bg, p.success, false)
                 .p_4()
-                .rounded_md()
-                .bg(rgb(ACCENT_GREEN_BG))
-                .border_1()
-                .border_color(rgb(ACCENT_GREEN))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(icon("check", 18., p.success))
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(ACCENT_GREEN))
-                        .child(format!(
-                            "Actualización v{} descargada y verificada",
-                            info.TargetFullRelease.Version
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child("Pulsa «Aplicar y reiniciar» para completar la actualización."),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(p.success))
+                                .child(format!(
+                                    "Actualización v{} descargada y verificada",
+                                    info.TargetFullRelease.Version
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.secondary))
+                                .child("Pulsa «Aplicar y reiniciar» para completar la actualización."),
+                        ),
                 ),
 
             SetupState::Installed {
@@ -655,127 +774,151 @@ impl SetupWindow {
                     format!("{} v{version} instalado", self.config.product.app_name)
                 };
                 let detail = if *launched_installer {
-                    "Sigue los pasos del asistente nativo para terminar la instalación.".to_string()
+                    "Sigue los pasos del asistente nativo para terminar.".to_string()
                 } else {
                     format!("Ubicación: {}", install_dir.display())
                 };
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+                p.surface_outlined(p.success_bg, p.success, false)
                     .p_4()
-                    .rounded_md()
-                    .bg(rgb(ACCENT_GREEN_BG))
-                    .border_1()
-                    .border_color(rgb(ACCENT_GREEN))
-                    .child(div().text_sm().text_color(rgb(ACCENT_GREEN)).child(title))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(icon("check", 18., p.success))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(detail),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.)).text_color(rgb(p.success)).child(title))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(p.secondary))
+                                    .child(detail),
+                            ),
                     )
             }
 
-            SetupState::UpToDate { current_version } => div()
-                .flex()
-                .flex_col()
-                .gap_1()
+            SetupState::UpToDate { current_version } => p
+                .surface_outlined(p.success_bg, p.success, false)
                 .p_4()
-                .rounded_md()
-                .bg(rgb(ACCENT_GREEN_BG))
-                .border_1()
-                .border_color(rgb(ACCENT_GREEN))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(icon("check", 18., p.success))
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(ACCENT_GREEN))
-                        .child("Estás en la última versión"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(format!(
-                            "{} v{current_version} ya está actualizado.",
-                            self.config.product.app_name
-                        )),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(p.success))
+                                .child("Estás en la última versión"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.secondary))
+                                .child(format!(
+                                    "{} v{current_version} ya está actualizado.",
+                                    self.config.product.app_name
+                                )),
+                        ),
                 ),
 
-            SetupState::FeedEmpty => div()
-                .flex()
-                .flex_col()
-                .gap_1()
+            SetupState::FeedEmpty => p
+                .surface_outlined(p.warning_bg, p.warning, false)
                 .p_4()
-                .rounded_md()
-                .bg(rgb(ACCENT_AMBER_BG))
-                .border_1()
-                .border_color(rgb(ACCENT_AMBER))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(icon("info", 18., p.warning))
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(ACCENT_AMBER))
-                        .child("No hay paquetes disponibles"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(format!(
-                            "El feed del canal «{}» no contiene ningún paquete Full todavía.",
-                            self.config.channel
-                        )),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(p.warning))
+                                .child("No hay paquetes disponibles"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.secondary))
+                                .child(format!(
+                                    "El canal «{}» no contiene ningún paquete Full todavía.",
+                                    self.config.channel
+                                )),
+                        ),
                 ),
 
-            SetupState::Error(msg) => div()
-                .flex()
-                .flex_col()
-                .gap_1()
+            SetupState::Error(msg) => p
+                .surface_outlined(p.error_bg, p.error, false)
                 .p_4()
-                .rounded_md()
-                .bg(rgb(ACCENT_RED_BG))
-                .border_1()
-                .border_color(rgb(ACCENT_RED))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(icon("alert", 18., p.error))
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(ACCENT_RED))
-                        .child("No se pudo completar la operación"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(msg.clone()),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(p.error))
+                                .child("No se pudo completar la operación"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.secondary))
+                                .child(msg.clone()),
+                        ),
                 ),
         }
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let primary_button = match &self.state {
-            SetupState::Idle => div()
-                .id("btn-check")
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(rgb(ACCENT_BLUE))
-                .hover(|s| s.bg(rgb(ACCENT_BLUE_HOVER)))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(rgb(0xFFFFFF))
-                .on_click(cx.listener(|this, _, _, cx| this.start_check(cx)))
-                .child("Buscar versión"),
+        let p = self.palette;
 
-            SetupState::Checking => div()
-                .id("btn-checking")
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(rgb(BG_SUBTLE))
-                .text_sm()
-                .text_color(rgb(TEXT_MUTED))
-                .child("Buscando..."),
+        let primary_key = |id: &'static str, label: String, icon_name: &'static str, enabled: bool| {
+            p.key(
+                if enabled { p.play_bg } else { p.elevated },
+                if enabled { p.play_frame } else { p.frame },
+            )
+            .id(id)
+            .px_5()
+            .py_2p5()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(13.))
+            .text_color(rgb(if enabled { p.accent_fg } else { p.muted }))
+            .when(enabled, |el| {
+                el.cursor_pointer().hover(|s| s.bg(rgb(p.play_hover)).opacity(0.96))
+            })
+            .child(icon(
+                icon_name,
+                14.,
+                if enabled { p.accent_fg } else { p.muted },
+            ))
+            .child(label)
+        };
+
+        let primary_button = match &self.state {
+            SetupState::Idle => primary_key("btn-check", "Buscar versión".into(), "search", true)
+                .on_click(cx.listener(|this, _, _, cx| this.start_check(cx))),
+
+            SetupState::Checking => {
+                primary_key("btn-checking", "Buscando...".into(), "history", false)
+            }
 
             SetupState::Available {
                 info,
@@ -784,52 +927,28 @@ impl SetupWindow {
                 let info_clone = info.clone();
                 let fresh = *is_fresh_install;
                 let label = if fresh {
-                    "Instalar"
+                    "Instalar ahora".to_string()
                 } else {
-                    "Descargar actualización"
+                    "Descargar actualización".to_string()
                 };
-                div()
-                    .id("btn-download")
-                    .px_4()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(ACCENT_BLUE))
-                    .hover(|s| s.bg(rgb(ACCENT_BLUE_HOVER)))
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(rgb(0xFFFFFF))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                primary_key("btn-download", label, "download", true).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.start_download(info_clone.clone(), fresh, cx);
-                    }))
-                    .child(label)
+                    },
+                ))
             }
 
-            SetupState::Downloading { .. } => div()
-                .id("btn-downloading")
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(rgb(BG_SUBTLE))
-                .text_sm()
-                .text_color(rgb(TEXT_MUTED))
-                .child("Instalando..."),
+            SetupState::Downloading { .. } => {
+                primary_key("btn-downloading", "Instalando...".into(), "download", false)
+            }
 
             SetupState::ReadyToApply { info } => {
                 let info_clone = info.clone();
-                div()
-                    .id("btn-apply")
-                    .px_4()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(ACCENT_GREEN))
-                    .hover(|s| s.opacity(0.9))
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(rgb(0x0B0D12))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                primary_key("btn-apply", "Aplicar y reiniciar".into(), "play", true).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.apply_update(info_clone.clone(), cx);
-                    }))
-                    .child("Aplicar y reiniciar")
+                    }),
+                )
             }
 
             SetupState::Installed {
@@ -839,67 +958,51 @@ impl SetupWindow {
             } => {
                 let target_clone = target.clone();
                 let label = format!("Abrir {}", self.config.product.app_name);
-                div()
-                    .id("btn-launch")
-                    .px_4()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(ACCENT_GREEN))
-                    .hover(|s| s.opacity(0.9))
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(rgb(0x0B0D12))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                primary_key("btn-launch", label, "play", true).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.open_installed_app(target_clone.clone(), cx);
-                    }))
-                    .child(label)
+                    },
+                ))
             }
 
             SetupState::Installed { .. }
             | SetupState::UpToDate { .. }
-            | SetupState::FeedEmpty => div()
-                .id("btn-recheck")
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(rgb(ACCENT_BLUE))
-                .hover(|s| s.bg(rgb(ACCENT_BLUE_HOVER)))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(rgb(0xFFFFFF))
-                .on_click(cx.listener(|this, _, _, cx| this.start_check(cx)))
-                .child("Comprobar de nuevo"),
+            | SetupState::FeedEmpty => {
+                primary_key("btn-recheck", "Comprobar de nuevo".into(), "search", true)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_check(cx)))
+            }
 
-            SetupState::Error(_) => div()
-                .id("btn-retry")
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(rgb(ACCENT_BLUE))
-                .hover(|s| s.bg(rgb(ACCENT_BLUE_HOVER)))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(rgb(0xFFFFFF))
-                .on_click(cx.listener(|this, _, _, cx| this.start_check(cx)))
-                .child("Reintentar"),
+            SetupState::Error(_) => primary_key("btn-retry", "Reintentar".into(), "history", true)
+                .on_click(cx.listener(|this, _, _, cx| this.start_check(cx))),
         };
 
         div()
+            .w_full()
+            .bg(rgb(p.input))
+            .border_t_1()
+            .border_color(rgb(p.frame.edge))
+            .px_5()
+            .py_3p5()
             .flex()
             .items_center()
             .justify_between()
-            .pt_3()
-            .border_t_1()
-            .border_color(rgb(BORDER_SUBTLE))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(format!(
-                        "{} · v{}",
-                        self.config.product.author,
-                        env!("CARGO_PKG_VERSION")
-                    )),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("logo", 14., p.muted))
+                    .child(
+                        div()
+                            .font_family("Monocraft")
+                            .text_size(px(10.))
+                            .text_color(rgb(p.muted))
+                            .child(format!(
+                                "{} · v{}",
+                                self.config.product.author,
+                                env!("CARGO_PKG_VERSION")
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -907,19 +1010,19 @@ impl SetupWindow {
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
+                        p.key(p.elevated, p.frame)
                             .id("btn-close")
                             .px_4()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(BG_SUBTLE))
-                            .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
-                            .hover(|s| s.bg(rgb(0x222A3D)))
+                            .py_2p5()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
                             .cursor_pointer()
-                            .text_sm()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(12.))
+                            .text_color(rgb(p.secondary))
                             .on_click(cx.listener(|_, _, _, cx| cx.quit()))
+                            .child(icon("x", 13., p.secondary))
                             .child("Cerrar"),
                     )
                     .child(primary_button),
@@ -929,66 +1032,58 @@ impl SetupWindow {
 
 impl Render for SetupWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
         div()
             .size_full()
-            .bg(rgb(BG_WINDOW))
-            .p_5()
+            .bg(rgb(p.workspace))
+            .font_family("Inter")
             .flex()
             .flex_col()
             .justify_between()
+            .child(self.render_hero())
             .child(
                 div()
+                    .flex_1()
+                    .p_5()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .p_5()
-                    .rounded_xl()
-                    .bg(rgb(BG_CARD))
-                    .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(self.render_header())
-                    .child(self.render_metadata_grid(cx))
+                    .justify_center()
+                    .gap_3()
+                    .child(self.render_top_cards(cx))
+                    .child(self.render_paths_strip())
                     .child(self.render_status_panel()),
             )
             .child(self.render_footer(cx))
     }
 }
 
-fn render_progress_bar(percent: i16, indeterminate_style: bool) -> impl IntoElement {
-    let ratio = (percent.clamp(0, 100) as f32) / 100.0;
-    let fill_color = if indeterminate_style {
-        0x60A5FA
-    } else {
-        ACCENT_BLUE
-    };
-
-    div()
-        .w_full()
-        .h(px(8.0))
-        .rounded_full()
-        .bg(rgb(BG_WINDOW))
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(gpui::relative(ratio.max(0.04)))
-                .rounded_full()
-                .bg(rgb(fill_color)),
-        )
-}
-
-/// Arranca la ventana principal de GPUI.
+/// Arranca la ventana principal de GPUI cargando fuentes oficiales y assets SVG.
 pub fn run_gui(config: AppConfig) {
-    application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(640.0), px(460.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
-        };
+    application()
+        .with_assets(visual::Assets)
+        .run(move |cx: &mut App| {
+            for font in [
+                include_bytes!("../assets/Monocraft.ttf").as_slice(),
+                include_bytes!("../assets/inter-400.ttf").as_slice(),
+                include_bytes!("../assets/inter-600.ttf").as_slice(),
+                include_bytes!("../assets/inter-700.ttf").as_slice(),
+                include_bytes!("../assets/nunito-600.ttf").as_slice(),
+                include_bytes!("../assets/nunito-700.ttf").as_slice(),
+            ] {
+                let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(font)]);
+            }
 
-        let cfg = config.clone();
-        cx.open_window(options, move |_, cx| cx.new(|_| SetupWindow::new(cfg)))
+            let bounds = Bounds::centered(None, size(px(760.0), px(520.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+
+            let cfg = config.clone();
+            cx.open_window(options, move |_, cx| {
+                cx.new(|cx| SetupWindow::new(cfg, cx))
+            })
             .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+            cx.activate(true);
+        });
 }
